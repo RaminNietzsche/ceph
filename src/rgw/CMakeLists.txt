@@ -821,6 +821,7 @@ set(radosgw_admin_srcs
   radosgw-admin/radosgw-admin.cc
   radosgw-admin/account.cc
   radosgw-admin/bucket.cc
+  radosgw-admin/bucket_platform_policy.cc
   radosgw-admin/user.cc
   radosgw-admin/usage.cc
   radosgw-admin/quota_ratelimit.cc

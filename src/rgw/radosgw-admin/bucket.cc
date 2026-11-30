@@ -2,6 +2,7 @@
 // vim: ts=8 sw=2 sts=2 expandtab ft=cpp
 
 #include "radosgw-admin/bucket.h"
+#include "radosgw-admin/bucket_platform_policy.h"
 
 #include <iostream>
 #include <list>
@@ -1026,6 +1027,23 @@ int rgw_admin_bucket(const DoutPrefixProvider* dpp,
         return -ret;
       }
     }
+  }
+
+  if (command == rgw_admin::OPT::BUCKET_PLATFORM_POLICY_GET ||
+      command == rgw_admin::OPT::BUCKET_PLATFORM_POLICY_SET ||
+      command == rgw_admin::OPT::BUCKET_PLATFORM_POLICY_RM) {
+    rgw_admin_bucket_platform_policy_options ppopts;
+    ppopts.command = command;
+    ppopts.tenant = tenant;
+    ppopts.bucket_name = bucket_name;
+    ppopts.bucket_id = bucket_id;
+    if (o.policy_doc) {
+      ppopts.policy_doc = *o.policy_doc;
+    }
+    if (o.infile) {
+      ppopts.infile = *o.infile;
+    }
+    return rgw_admin_bucket_platform_policy(dpp, driver, ppopts);
   }
 
   return 0;

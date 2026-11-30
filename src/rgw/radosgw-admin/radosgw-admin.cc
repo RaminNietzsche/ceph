@@ -235,6 +235,9 @@ void usage()
   cout << "  bucket logging flush             flush pending log records object of source bucket to the log bucket\n";
   cout << "  bucket logging info              get info on bucket logging configuration on source bucket or list of sources in log bucket\n";
   cout << "  bucket logging list              list the log objects pending commit for the source bucket\n";
+  cout << "  bucket platform-policy get       get the operator-managed Deny policy of a bucket\n";
+  cout << "  bucket platform-policy set       set the operator-managed Deny policy of a bucket\n";
+  cout << "  bucket platform-policy rm        remove the operator-managed Deny policy of a bucket\n";
   cout << "  bi get                           retrieve bucket index object entries\n";
   cout << "  bi put                           store bucket index object entries\n";
   cout << "  bi list                          list raw bucket index entries\n";
@@ -681,6 +684,9 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket logging flush", OPT::BUCKET_LOGGING_FLUSH },
   { "bucket logging info", OPT::BUCKET_LOGGING_INFO },
   { "bucket logging list", OPT::BUCKET_LOGGING_LIST },
+  { "bucket platform-policy get", OPT::BUCKET_PLATFORM_POLICY_GET },
+  { "bucket platform-policy set", OPT::BUCKET_PLATFORM_POLICY_SET },
+  { "bucket platform-policy rm", OPT::BUCKET_PLATFORM_POLICY_RM },
   { "policy", OPT::POLICY },
 #ifdef WITH_RADOSGW_RADOS
   { "log list", OPT::LOG_LIST },
@@ -2824,6 +2830,8 @@ int main(int argc, const char **argv)
                                         OPT::BUCKET_CHOWN,
                                         OPT::BUCKET_SUSPEND,
                                         OPT::BUCKET_UNSUSPEND,
+                                        OPT::BUCKET_PLATFORM_POLICY_SET,
+                                        OPT::BUCKET_PLATFORM_POLICY_RM,
 #ifdef WITH_RADOSGW_RADOS
                                         OPT::METADATA_PUT,
                                         OPT::METADATA_RM,
@@ -3331,6 +3339,9 @@ int main(int argc, const char **argv)
       opt_cmd == OPT::BUCKET_RM ||
       opt_cmd == OPT::BUCKET_SUSPEND ||
       opt_cmd == OPT::BUCKET_UNSUSPEND ||
+      opt_cmd == OPT::BUCKET_PLATFORM_POLICY_GET ||
+      opt_cmd == OPT::BUCKET_PLATFORM_POLICY_SET ||
+      opt_cmd == OPT::BUCKET_PLATFORM_POLICY_RM ||
       opt_cmd == OPT::POLICY
       ) {
     rgw_admin_bucket_options bopts;
@@ -3386,6 +3397,8 @@ int main(int argc, const char **argv)
     bopts.format_arg_passed = format_arg_passed;
     bopts.check_head_obj_locator = check_head_obj_locator;
     bopts.remove_bad = remove_bad;
+    bopts.policy_doc = &perm_policy_doc;
+    bopts.infile = &infile;
     ret = rgw_admin_bucket(dpp(), driver, *site, formatter.get(), stream_flusher,
                            user, user_op, bucket_op, bucket, bopts);
     if (ret != 0) {

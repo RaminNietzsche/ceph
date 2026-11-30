@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <vector>
 #include <algorithm>
+#include <iomanip>  // for std::setprecision, std::fixed
+#include <iterator>
 #include <string>
 #include <boost/tokenizer.hpp>
 
@@ -40,7 +42,7 @@ using rgw::ARN;
 using rgw::IAM::Effect;
 using rgw::IAM::op_to_perm;
 using rgw::IAM::Policy;
-using rgw::IAM::PolicyPrincipal;
+using rgw::IAM::Statement;
 
 const uint32_t RGWBucketInfo::NUM_SHARDS_BLIND_BUCKET(UINT32_MAX);
 
@@ -876,7 +878,7 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
     int fpos = str.find('&', pos);
     if (fpos  < pos) {
        end = true;
-       fpos = str.size(); 
+       fpos = str.size();
     }
     std::string nameval = url_decode(str.substr(pos, fpos - pos), true);
     NameVal nv(std::move(nameval));
@@ -907,7 +909,7 @@ int RGWHTTPArgs::parse(const DoutPrefixProvider *dpp)
       append(name, val);
     }
 
-    pos = fpos + 1;  
+    pos = fpos + 1;
   }
 
   return 0;
@@ -1123,7 +1125,11 @@ struct perm_state_from_req_state : public perm_state_base {
 		      _s->perm_mask,
 		      _s->defer_to_bucket_acls,
 		      _s->public_access_block),
-      s(_s) {}
+      s(_s) {
+    platform_policy = _s->platform_policy;
+    platform_policy_exempt =
+      _s->system_request || _s->auth.identity->is_admin();
+  }
 
   std::optional<bool> get_request_payer() const override {
     const char *request_payer = s->info.env->get("HTTP_X_AMZ_REQUEST_PAYER");
@@ -1152,13 +1158,26 @@ Effect eval_or_pass(const DoutPrefixProvider* dpp,
                     const rgw::IAM::Environment& env,
                     boost::optional<const rgw::auth::Identity&> id,
                     const uint64_t op,
-                    const ARN& resource,
-                    boost::optional<rgw::IAM::PolicyPrincipal&> princ_type=boost::none) {
+                    boost::optional<const ARN&> resource,
+                    boost::optional<rgw::auth::Principal>& principal) {
   if (!policy) {
     return Effect::Pass;
   } else {
-    return policy->eval(dpp, env, id, op, resource, princ_type);
+    return policy->eval(dpp, env, id, op, resource, principal);
   }
+}
+
+bool platform_policy_denies(const DoutPrefixProvider* dpp,
+                            const perm_state_base* ps,
+                            uint64_t op,
+                            const rgw::ARN& arn)
+{
+  if (ps->platform_policy_exempt || !ps->platform_policy) {
+    return false;
+  }
+  boost::optional<rgw::auth::Principal> principal;
+  return eval_or_pass(dpp, *ps->platform_policy, ps->env, *ps->identity,
+                      op, arn, arn, principal) == Effect::Deny;
 }
 
 Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
@@ -1168,7 +1187,8 @@ Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
                           const ARN& arn) {
   auto policy_res = Effect::Pass, prev_res = Effect::Pass;
   for (auto& policy : policies) {
-    if (policy_res = eval_or_pass(dpp, policy, env, boost::none, op, arn);
+    boost::optional<rgw::auth::Principal> principal; // ignored
+    if (policy_res = policy.eval(env, boost::none, op, arn, principal);
         policy_res == Effect::Deny) {
       ldpp_dout(dpp, 10) << __func__ << " Deny from " << policy << dendl;
       return policy_res;
@@ -1185,24 +1205,33 @@ Effect eval_identity_or_session_policies(const DoutPrefixProvider* dpp,
 } // anonymous namespace
 
 // determine whether a request is allowed or denied within an account
+// identity_arn is used to match Resource/NotResource arns for identity policy,
+// while resource_arn is used to match Resource/NotResource arns for resource
+// policy. when the resource policy being evaluated is a role trust policy,
+// the given resource_arn must be boost::none
 Effect evaluate_iam_policies(
     const DoutPrefixProvider* dpp,
     const rgw::IAM::Environment& env,
     const rgw::auth::Identity& identity,
-    bool account_root, uint64_t op, const rgw::ARN& arn,
+    bool account_root, uint64_t op,
+    const rgw::ARN& identity_arn,
+    boost::optional<const ARN&> resource_arn,
     const boost::optional<Policy>& resource_policy,
     const vector<Policy>& identity_policies,
-    const vector<Policy>& session_policies)
+    const vector<Policy>& session_policies,
+    bool cross_account)
 {
-  auto identity_res = eval_identity_or_session_policies(dpp, identity_policies, env, op, arn);
+  auto identity_res = eval_identity_or_session_policies(
+      dpp, identity_policies, env, op, identity_arn);
   if (identity_res == Effect::Deny) {
     ldpp_dout(dpp, 10) << __func__ << ": explicit deny from identity-based policy" << dendl;
     return Effect::Deny;
   }
 
-  PolicyPrincipal princ_type = PolicyPrincipal::Other;
+  // Principal matched by resource policy
+  boost::optional<rgw::auth::Principal> principal;
   auto resource_res = eval_or_pass(dpp, resource_policy, env, identity,
-                                   op, arn, princ_type);
+                                   op, resource_arn, principal);
   if (resource_res == Effect::Deny) {
     ldpp_dout(dpp, 10) << __func__ << ": explicit deny from resource-based policy" << dendl;
     return Effect::Deny;
@@ -1210,45 +1239,48 @@ Effect evaluate_iam_policies(
 
   //Take into account session policies, if the identity making a request is a role
   if (!session_policies.empty()) {
-    auto session_res = eval_identity_or_session_policies(dpp, session_policies, env, op, arn);
+    auto session_res = eval_identity_or_session_policies(
+        dpp, session_policies, env, op, identity_arn);
     if (session_res == Effect::Deny) {
       ldpp_dout(dpp, 10) << __func__ << ": explicit deny from session policy" << dendl;
       return Effect::Deny;
     }
-    if (princ_type == PolicyPrincipal::Role) {
-      //Intersection of session policy and identity policy plus intersection of session policy and bucket policy
-      if (session_res == Effect::Allow && identity_res == Effect::Allow) {
-        ldpp_dout(dpp, 10) << __func__ << ": allowed by session and identity-based policy" << dendl;
-        return Effect::Allow;
+    if (session_res == Effect::Allow && identity_res == Effect::Allow) {
+      ldpp_dout(dpp, 10) << __func__ << ": allowed by session and identity-based policy" << dendl;
+      return Effect::Allow;
+    }
+    if (principal) {
+      if (principal->is_role()) {
+        //Intersection of session policy and identity policy plus intersection of session policy and bucket policy
+        if (session_res == Effect::Allow && resource_res == Effect::Allow) {
+          ldpp_dout(dpp, 10) << __func__ << ": allowed by session and resource-based policy" << dendl;
+          return Effect::Allow;
+        }
       }
-      if (session_res == Effect::Allow && resource_res == Effect::Allow) {
-        ldpp_dout(dpp, 10) << __func__ << ": allowed by session and resource-based policy" << dendl;
-        return Effect::Allow;
-      }
-    } else if (princ_type == PolicyPrincipal::Session) {
-      //Intersection of session policy and identity policy plus bucket policy
-      if (session_res == Effect::Allow && identity_res == Effect::Allow) {
-        ldpp_dout(dpp, 10) << __func__ << ": allowed by session and identity-based policy" << dendl;
-        return Effect::Allow;
-      }
-      if (resource_res == Effect::Allow) {
-        ldpp_dout(dpp, 10) << __func__ << ": allowed by resource-based policy" << dendl;
-        return Effect::Allow;
-      }
-    } else if (princ_type == PolicyPrincipal::Other) {// there was no match in the bucket policy
-      if (session_res == Effect::Allow && identity_res == Effect::Allow) {
-        ldpp_dout(dpp, 10) << __func__ << ": allowed by session and identity-based policy" << dendl;
-        return Effect::Allow;
+      // tenanted roles may also match the user principal that assumed the role
+      if (principal->is_assumed_role() || principal->is_user()) {
+        //Intersection of session policy and identity policy plus bucket policy
+        if (resource_res == Effect::Allow) {
+          ldpp_dout(dpp, 10) << __func__ << ": allowed by resource-based policy" << dendl;
+          return Effect::Allow;
+        }
       }
     }
     ldpp_dout(dpp, 10) << __func__ << ": implicit deny from session policy" << dendl;
     return Effect::Pass;
   }
 
-  // Allow from resource policy overrides implicit deny from identity
+  // unless granted to the account principal, Allow from resource policy
+  // overrides implicit deny from identity. but only same-account evaluation
+  // considers both
   if (resource_res == Effect::Allow) {
-    ldpp_dout(dpp, 10) << __func__ << ": allowed by resource-based policy" << dendl;
-    return Effect::Allow;
+    if (!cross_account && principal && principal->is_account()) {
+      ldpp_dout(dpp, 10) << __func__ << ": account principal allowed by "
+          "resource-based policy, but identity-based policy still required" << dendl;
+    } else {
+      ldpp_dout(dpp, 10) << __func__ << ": allowed by resource-based policy" << dendl;
+      return Effect::Allow;
+    }
   }
 
   if (identity_res == Effect::Allow) {
@@ -1275,9 +1307,11 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
                             bool mandatory_policy)
 {
   const bool account_root = (s->identity->get_identity_type() == TYPE_ROOT);
+  constexpr bool cross_account = false;
   const auto effect = evaluate_iam_policies(dpp, s->env, *s->identity,
-                                            account_root, op, res, {},
-                                            user_policies, session_policies);
+                                            account_root, op, res, res, {},
+                                            user_policies, session_policies,
+                                            cross_account);
   if (effect == Effect::Deny) {
     return false;
   }
@@ -1296,12 +1330,39 @@ bool verify_user_permission(const DoutPrefixProvider* dpp,
   return verify_user_permission_no_policy(dpp, s, user_acl, perm);
 }
 
+bool is_capped_keystone_identity(uint32_t perm_mask,
+                                 const rgw::auth::Identity& identity)
+{
+  return perm_mask != RGW_PERM_FULL_CONTROL &&
+         identity.get_identity_type() == TYPE_KEYSTONE;
+}
+
+bool verify_owner_permission(const rgw::auth::Identity& identity,
+                             uint32_t perm_mask,
+                             const rgw_owner& owner, uint32_t perm)
+{
+  if (!identity.is_owner_of(owner))
+    return false;
+  if (is_capped_keystone_identity(perm_mask, identity))
+    return (perm & perm_mask) == perm;
+  return true;
+}
+
 bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
                                       struct perm_state_base * const s,
                                       const RGWAccessControlPolicy& user_acl,
                                       const int perm)
 {
   if (s->identity->get_identity_type() == TYPE_ROLE)
+    return false;
+
+  /* A capped Keystone identity must not pass the account-scoped
+   * default-allows below (CreateBucket, Swift account metadata,
+   * bulk-upload container creation). Enforce the mask before the empty-ACL
+   * shortcut. A bucket policy naming the user is evaluated earlier in
+   * verify_user_permission() and is unaffected. */
+  if (is_capped_keystone_identity(s->perm_mask, *s->identity) &&
+      (perm & (int)s->perm_mask) != perm)
     return false;
 
   /* S3 doesn't support account ACLs, so user_acl will be uninitialized. */
@@ -1337,6 +1398,81 @@ bool verify_user_permission_no_policy(const DoutPrefixProvider* dpp,
   return verify_user_permission_no_policy(dpp, &ps, s->user_acl, perm);
 }
 
+Effect evaluate_resource_permission(
+    const DoutPrefixProvider* dpp,
+    const rgw::IAM::Environment& env,
+    const rgw::auth::Identity& identity,
+    uint64_t op,
+    const rgw::ARN& identity_arn,
+    boost::optional<const rgw::ARN&> resource_arn,
+    const rgw_owner& resource_owner,
+    const boost::optional<rgw::IAM::Policy>& resource_policy,
+    const std::vector<rgw::IAM::Policy>& identity_policies,
+    const std::vector<rgw::IAM::Policy>& session_policies)
+{
+  ldpp_dout(dpp, 16) << __func__ << ": policy: " << resource_policy
+      << " resource: " << identity_arn << dendl;
+
+  if (identity.get_account()) {
+    const bool account_root = (identity.get_identity_type() == TYPE_ROOT);
+    if (!identity.is_owner_of(resource_owner)) {
+      ldpp_dout(dpp, 4) << "cross-account request for resource owner "
+          << resource_owner << " != " << identity.get_aclowner().id << dendl;
+      constexpr bool cross_account = true;
+      // cross-account requests evaluate the identity-based policies separately
+      // from the resource-based policies and require Allow from both
+      const auto identity_res = evaluate_iam_policies(
+          dpp, env, identity, account_root, op, identity_arn, resource_arn,
+          {}, identity_policies, session_policies, cross_account);
+      if (identity_res == rgw::IAM::Effect::Deny) {
+        return Effect::Deny;
+      }
+      boost::optional<rgw::auth::Principal> principal; // ignored
+      const auto resource_res = eval_or_pass(dpp, resource_policy, env, identity,
+                                             op, resource_arn, principal);
+      if (resource_res == Effect::Deny) {
+        ldpp_dout(dpp, 10) << __func__ << ": explicit deny from resource-based policy" << dendl;
+        return Effect::Deny;
+      }
+      if (resource_res == Effect::Pass) {
+        ldpp_dout(dpp, 10) << __func__ << ": implicit deny from resource-based policy" << dendl;
+        return Effect::Pass;
+      }
+      return identity_res;
+    } else {
+      // require an Allow from either identity- or resource-based policy
+      constexpr bool cross_account = false;
+      return evaluate_iam_policies(
+          dpp, env, identity, account_root, op, identity_arn, resource_arn,
+          resource_policy, identity_policies, session_policies, cross_account);
+    }
+  }
+
+  constexpr bool account_root = false;
+  constexpr bool cross_account = false;
+  return evaluate_iam_policies(
+      dpp, env, identity, account_root, op, identity_arn, resource_arn,
+      resource_policy, identity_policies, session_policies, cross_account);
+}
+
+bool verify_resource_permission(
+    const DoutPrefixProvider* dpp,
+    const rgw::IAM::Environment& env,
+    const rgw::auth::Identity& identity,
+    uint64_t op,
+    const rgw::ARN& identity_arn,
+    boost::optional<const rgw::ARN&> resource_arn,
+    const rgw_owner& resource_owner,
+    const boost::optional<rgw::IAM::Policy>& resource_policy,
+    const std::vector<rgw::IAM::Policy>& identity_policies,
+    const std::vector<rgw::IAM::Policy>& session_policies)
+{
+  return Effect::Allow == evaluate_resource_permission(
+      dpp, env, identity, op, identity_arn,
+      resource_arn, resource_owner, resource_policy,
+      identity_policies, session_policies);
+}
+
 bool verify_requester_payer_permission(const perm_state_base *s)
 {
   if (!s->bucket_info.requester_pays)
@@ -1366,10 +1502,17 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
 			      const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& identity_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op, bool* granted_by_acl)
+                              const uint64_t op,
+                              bool cross_account,
+                              bool* granted_by_acl)
 {
   if (!verify_requester_payer_permission(s))
     return false;
+
+  if (platform_policy_denies(dpp, s, op, arn)) {
+    ldpp_dout(dpp, 10) << __func__ << ": denied by platform bucket policy" << dendl;
+    return false;
+  }
 
   if (bucket_policy) {
     ldpp_dout(dpp, 16) << __func__ << ": policy: " << bucket_policy.get()
@@ -1386,8 +1529,8 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
   }
 
   const auto effect = evaluate_iam_policies(
-      dpp, s->env, *s->identity, account_root, op, arn,
-      bucket_policy, identity_policies, session_policies);
+      dpp, s->env, *s->identity, account_root, op, arn, arn,
+      bucket_policy, identity_policies, session_policies, cross_account);
   if (effect == Effect::Deny) {
     return false;
   }
@@ -1407,9 +1550,13 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
 			      const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& user_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op)
+                              const uint64_t op,
+                              const boost::optional<Policy>& resource_platform_policy)
 {
   perm_state_from_req_state ps(s);
+  if (resource_platform_policy) {
+    ps.platform_policy = resource_platform_policy;
+  }
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
   if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
@@ -1422,27 +1569,32 @@ bool verify_bucket_permission(const DoutPrefixProvider* dpp,
     if (!ps.identity->is_owner_of(s->bucket_owner.id)) {
       ldpp_dout(dpp, 4) << "cross-account request for bucket owner "
           << s->bucket_owner.id << " != " << s->owner.id << dendl;
+      constexpr bool cross_account = true;
       // cross-account requests evaluate the identity-based policies separately
       // from the resource-based policies and require Allow from both
       return verify_bucket_permission(dpp, &ps, arn, account_root, {}, {}, {},
                                       user_policies, session_policies, op,
-                                      &s->granted_by_acl)
+                                      cross_account, &s->granted_by_acl)
           && verify_bucket_permission(dpp, &ps, arn, false, user_acl,
                                       bucket_acl, bucket_policy, {}, {}, op,
-                                      &s->granted_by_acl);
+                                      cross_account, &s->granted_by_acl);
     } else {
+      constexpr bool cross_account = false;
       // don't consult acls for same-account access. require an Allow from
       // either identity- or resource-based policy
       return verify_bucket_permission(dpp, &ps, arn, account_root, {}, {},
                                       bucket_policy, user_policies,
-                                      session_policies, op, &s->granted_by_acl);
+                                      session_policies, op,
+                                      cross_account, &s->granted_by_acl);
     }
   }
   constexpr bool account_root = false;
+  constexpr bool cross_account = false;
   return verify_bucket_permission(dpp, &ps, arn, account_root,
                                   user_acl, bucket_acl,
                                   bucket_policy, user_policies,
-                                  session_policies, op, &s->granted_by_acl);
+                                  session_policies, op,
+                                  cross_account, &s->granted_by_acl);
 }
 
 bool verify_bucket_permission_no_policy(const DoutPrefixProvider* dpp,
@@ -1538,10 +1690,18 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
                               const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& identity_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op, bool* granted_by_acl)
+                              const uint64_t op,
+                              bool cross_account,
+                              bool* granted_by_acl)
 {
   if (!verify_requester_payer_permission(ps))
     return false;
+
+  const auto arn = rgw::ARN(obj);
+  if (platform_policy_denies(dpp, ps, op, arn)) {
+    ldpp_dout(dpp, 10) << __func__ << ": denied by platform bucket policy" << dendl;
+    return false;
+  }
 
   // If RestrictPublicBuckets is enabled and the bucket policy allows public access,
   // deny the request if the requester is not in the bucket owner account
@@ -1551,10 +1711,9 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, struct perm_state_b
     ldpp_dout(dpp, 10) << __func__ << ": public policies are blocked by the RestrictPublicBuckets block public access setting" << dendl;
     return false;
   }
-
   const auto effect = evaluate_iam_policies(
-      dpp, ps->env, *ps->identity, account_root, op, ARN(obj),
-      bucket_policy, identity_policies, session_policies);
+      dpp, ps->env, *ps->identity, account_root, op, arn, arn,
+      bucket_policy, identity_policies, session_policies, cross_account);
   if (effect == Effect::Deny) {
     return false;
   }
@@ -1575,9 +1734,13 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state * const s
                               const boost::optional<Policy>& bucket_policy,
                               const vector<Policy>& identity_policies,
                               const vector<Policy>& session_policies,
-                              const uint64_t op)
+                              const uint64_t op,
+                              const boost::optional<Policy>& resource_platform_policy)
 {
   perm_state_from_req_state ps(s);
+  if (resource_platform_policy) {
+    ps.platform_policy = resource_platform_policy;
+  }
   auto expected = s->info.env->get("HTTP_X_AMZ_EXPECTED_BUCKET_OWNER");
 
   if (expected && expected != to_expected_bucket_owner(s->bucket->get_owner())) {
@@ -1593,28 +1756,33 @@ bool verify_object_permission(const DoutPrefixProvider* dpp, req_state * const s
     if (!ps.identity->is_owner_of(object_owner)) {
       ldpp_dout(dpp, 4) << "cross-account request for object owner "
           << object_owner << " != " << s->owner.id << dendl;
+      constexpr bool cross_account = true;
       // cross-account requests evaluate the identity-based policies separately
       // from the resource-based policies and require Allow from both
       return verify_object_permission(dpp, &ps, obj, account_root, {}, {}, {}, {},
                                       identity_policies, session_policies, op,
-                                      &s->granted_by_acl)
+                                      cross_account, &s->granted_by_acl)
           && verify_object_permission(dpp, &ps, obj, false,
                                       user_acl, bucket_acl, object_acl,
-                                      bucket_policy, {}, {}, op, &s->granted_by_acl);
+                                      bucket_policy, {}, {}, op,
+                                      cross_account, &s->granted_by_acl);
     } else {
+      constexpr bool cross_account = false;
       // don't consult acls for same-account access. require an Allow from
       // either identity- or resource-based policy
       return verify_object_permission(dpp, &ps, obj, account_root, {}, {}, {},
                                       bucket_policy, identity_policies,
-                                      session_policies, op, &s->granted_by_acl);
+                                      session_policies, op,
+                                      cross_account, &s->granted_by_acl);
     }
   }
   constexpr bool account_root = false;
+  constexpr bool cross_account = false;
   return verify_object_permission(dpp, &ps, obj, account_root,
                                   user_acl, bucket_acl,
                                   object_acl, bucket_policy,
                                   identity_policies, session_policies, op,
-                                  &s->granted_by_acl);
+                                  cross_account, &s->granted_by_acl);
 }
 
 bool verify_object_permission_no_policy(const DoutPrefixProvider* dpp,
@@ -1734,7 +1902,7 @@ int verify_object_lock(const DoutPrefixProvider* dpp, const rgw::sal::Attrs& att
       return -EACCES;
     }
   }
-  
+
   return 0;
 }
 
@@ -1757,7 +1925,7 @@ public:
   }
 
   char to_num(char c) {
-    return table[(int)c];
+    return table[static_cast<unsigned char>(c)];
   }
 };
 
@@ -3234,7 +3402,6 @@ rgw_global_init(const std::map<std::string,std::string> *defaults,
 
   if ((config_store == "dbstore") ||
       (config_store == "posix") || 
-      (config_store == "motr") || 
       (config_store == "daos")) {
     // These stores don't use the mon
     flags |= CINIT_FLAG_NO_MON_CONFIG;
@@ -3258,9 +3425,43 @@ get_iam_policy_from_attr(CephContext* cct,
                          const std::map<std::string, bufferlist>& attrs,
                          const std::string& tenant)
 {
+  boost::optional<Policy> policy;
   if (auto i = attrs.find(RGW_ATTR_IAM_POLICY); i != attrs.end()) {
-    return Policy(cct, &tenant, i->second.to_str(), false);
-  } else {
+    policy.emplace(cct, &tenant, i->second.to_str(), false);
+  }
+  return policy;
+}
+
+boost::optional<rgw::IAM::Policy>
+get_platform_iam_policy_from_attr(CephContext* cct,
+                                  const std::map<std::string, bufferlist>& attrs,
+                                  const std::string& tenant)
+{
+  const auto iter = attrs.find(RGW_ATTR_PLATFORM_IAM_POLICY);
+  if (iter == attrs.end()) {
     return boost::none;
   }
+  Policy platform(cct, &tenant, iter->second.to_str(), false);
+  std::erase_if(platform.statements, [] (const Statement& s) {
+    return s.effect != Effect::Deny;
+  });
+  if (platform.statements.empty()) {
+    return boost::none;
+  }
+  return platform;
+}
+
+int rgw_validate_platform_policy(const Policy& policy, std::string* err)
+{
+  if (policy.statements.empty()) {
+    *err = "platform policy must contain at least one statement";
+    return -EINVAL;
+  }
+  for (const auto& s : policy.statements) {
+    if (s.effect != Effect::Deny) {
+      *err = "platform policy supports only Deny statements";
+      return -EINVAL;
+    }
+  }
+  return 0;
 }

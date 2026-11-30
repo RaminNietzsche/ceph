@@ -108,6 +108,9 @@ struct rgw_admin_bucket_options {
   bool format_arg_passed = false;
   bool check_head_obj_locator = false;
   bool remove_bad = false;
+
+  std::string* policy_doc = nullptr;
+  std::string* infile = nullptr;
 };
 
 int rgw_admin_bucket(const DoutPrefixProvider* dpp,
